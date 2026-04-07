@@ -1,0 +1,335 @@
+#pragma once
+#include <Arduino.h>
+#include "config.h"
+#include "utils.h"
+
+class EC800G
+{
+private:
+    HardwareSerial *serial;
+    String apn;
+    int networkFailCount = 0;
+    bool networkReady = false;
+    bool mqttReady = false;
+    void (*callback)(const char *, const char *) = nullptr;
+
+    int clientIndex = 0; // Chỉ 1 client
+    int msgId = 1;       // Tăng dần cho publish/subscribe
+    unsigned long lastCheck = 0;
+
+    int simFail = 0;
+    int atFail = 0;
+    unsigned long lastReset = 0;
+
+    String sendAT(String cmd, int timeout = 2000)
+    {
+        String res = "";
+        serial->println(cmd);
+        long t = millis();
+        while (millis() - t < timeout)
+        {
+            while (serial->available())
+            {
+                res += (char)serial->read();
+            }
+        }
+        Serial.println(">> " + cmd);
+        Serial.println("<< " + res);
+        return res;
+    }
+
+    // String sendAT(String cmd, int timeout = 2000)
+    // {
+    //     String res = "";
+    //     serial->println(cmd);
+
+    //     unsigned long t = millis();
+
+    //     while (millis() - t < timeout)
+    //     {
+    //         while (serial->available())
+    //         {
+    //             res += (char)serial->read();
+    //         }
+
+    //         delay(1); // ✅ dùng delay trong setup
+    //     }
+
+    //     return res;
+    // }
+
+public:
+    EC800G(HardwareSerial *ser, String apn) : serial(ser), apn(apn) {}
+
+    bool isAlive()
+    {
+        String res = sendAT("AT", 1000);
+        if (res.length() == 0)
+        {
+            atFail++;
+            return false;
+        }
+
+        if (res.indexOf("OK") != -1)
+        {
+            atFail = 0;
+            return true;
+        }
+
+        atFail++;
+        return false;
+    }
+    bool isSimReady()
+    {
+        String res = sendAT("AT+CPIN?");
+        return res.indexOf("READY") != -1;
+    }
+
+    bool isAttached()
+    {
+        String res = sendAT("AT+CGATT?");
+        return res.indexOf(": 1") != -1;
+    }
+    void begin(long baud = 115200)
+    {
+        serial->begin(baud);
+        // pinMode(MODEM_PWRKEY, OUTPUT);
+        digitalWrite(MODEM_PWRKEY, HIGH);
+        delay(100);
+        digitalWrite(MODEM_PWRKEY, LOW);
+        delay(3000); // giữ 1s (có module cần 1–2s)
+        digitalWrite(MODEM_PWRKEY, HIGH);
+        delay(5000);
+        sendAT("AT");
+        sendAT("ATE0"); // Tắt echo
+    }
+
+    bool isNetwork() { return networkReady; }
+    bool isMQTTConnected() { return mqttReady; }
+
+    void setCallback(void (*cb)(const char *, const char *)) { callback = cb; }
+
+    // ---------- Network ----------
+    void ensureNetwork()
+    {
+        if (millis() - lastCheck < 5000)
+            return;
+
+        lastCheck = millis();
+
+        // ===== LEVEL 0: check AT =====
+        if (!isAlive())
+        {
+            LogReconize("MODEM", "AT not response");
+
+            if (atFail >= 3)
+            {
+                resetLevel5(); // HARD RESET
+            }
+            return;
+        }
+
+        // ===== LEVEL 1: SIM =====
+        if (!isSimReady())
+        {
+            LogReconize("MODEM", "SIM not ready");
+            simFail++;
+
+            if (simFail >= 3)
+            {
+                resetLevel4(); // SOFT RESET
+            }
+            return;
+        }
+        simFail = 0;
+
+        // ===== LEVEL 2: ATTACH =====
+        if (!isAttached())
+        {
+            LogReconize("MODEM", "Attaching...");
+            sendAT("AT+CGATT=1");
+            networkFailCount++;
+
+            if (networkFailCount >= 3)
+            {
+                resetLevel3(); // NETWORK RESET
+            }
+            return;
+        }
+
+        // ===== LEVEL 3: PDP =====
+        String res = sendAT("AT+CGACT?");
+        if (res.indexOf(": 1,1") == -1)
+        {
+            LogReconize("MODEM", "Activate PDP...");
+            sendAT("AT+CGDCONT=1,\"IP\",\"" + apn + "\"");
+            sendAT("AT+CGACT=1,1");
+
+            networkFailCount++;
+
+            if (networkFailCount >= 5)
+            {
+                resetLevel4(); // SOFT RESET
+            }
+            return;
+        }
+
+        // ===== OK =====
+        networkReady = true;
+        networkFailCount = 0;
+        LogReconize("MODEM", "Network OK");
+    }
+    void resetLevel3()
+    {
+        if (millis() - lastReset < 10000)
+            return;
+
+        lastReset = millis();
+
+        LogReconize("MODEM", "Reset network");
+
+        sendAT("AT+CGATT=0");
+        sendAT("AT+CGATT=1");
+    }
+    void resetLevel4()
+    {
+        if (millis() - lastReset < 15000)
+            return;
+
+        lastReset = millis();
+
+        LogReconize("MODEM", "Soft reset");
+
+        sendAT("AT+CFUN=1,1");
+        delay(8000);
+
+        networkReady = false;
+        mqttReady = false;
+    }
+    void resetLevel5()
+    {
+        if (millis() - lastReset < 20000)
+            return;
+
+        lastReset = millis();
+
+        LogReconize("MODEM", "HARD RESET");
+
+        digitalWrite(MODEM_RSKEY, HIGH);
+        vTaskDelay(300 / portTICK_RATE_MS);
+        digitalWrite(MODEM_RSKEY, LOW);
+
+        networkReady = false;
+        mqttReady = false;
+        networkFailCount = 0;
+        simFail = 0;
+        atFail = 0;
+    }
+    // void resetModule()
+    // {
+    //     LogReconize("MODEM", "Resetting module...");
+    //     sendAT("AT+CFUN=1,1");
+    //     // digitalWrite(MODEM_PWRKEY, HIGH);
+    //     // vTaskDelay(100 / portTICK_RATE_MS);
+    //     // digitalWrite(MODEM_PWRKEY, LOW);
+    //     // vTaskDelay(3000 / portTICK_RATE_MS);
+    //     // digitalWrite(MODEM_PWRKEY, HIGH);
+
+    //     // digitalWrite(MODEM_RSKEY, HIGH);
+    //     // vTaskDelay(300 / portTICK_RATE_MS);
+    //     // digitalWrite(MODEM_RSKEY, LOW);
+
+    //     // vTaskDelay(5000 / portTICK_RATE_MS);
+
+    //     networkReady = false;
+    //     mqttReady = false;
+    //     networkFailCount = 0;
+    // }
+
+    // ---------- MQTT ----------
+    bool mqttOpen(const char *server, int port)
+    {
+        if (!networkReady)
+            return false;
+        String res = sendAT("AT+QMTOPEN=" + String(clientIndex) + ",\"" + String(server) + "\"," + String(port), 5000);
+        mqttReady = res.indexOf("+QMTOPEN: 0,0") >= 0;
+        return mqttReady;
+    }
+
+    bool mqttConnect(const char *clientId, const char *user = "", const char *pass = "")
+    {
+        if (!mqttReady)
+            return false;
+        String cmd = "AT+QMTCONN=" + String(clientIndex) + ",\"" + String(clientId) + "\",\"" + String(user) + "\",\"" + String(pass) + "\"";
+        String res = sendAT(cmd, 5000);
+        mqttReady = res.indexOf("+QMTCONN: 0,0,0") >= 0;
+        LogReconize("MQTT", mqttReady ? "Connected" : "Not Connected");
+        return mqttReady;
+    }
+
+    void mqttSubscribe(const char *topic, int qos = 1)
+    {
+        if (!mqttReady)
+            return;
+        String cmd = "AT+QMTSUB=" + String(clientIndex) + "," + String(msgId++) + ",\"" + String(topic) + "\"," + String(qos);
+        sendAT(cmd, 3000);
+    }
+
+    void mqttPublish(const char *topic, const char *payload, int qos = 1, bool retain = false)
+    {
+        if (!mqttReady)
+            return;
+        int len = strlen(payload);
+        // String cmd = "AT+QMTPUB=" + String(clientIndex) + "," + String(msgId++) + ",\"" + String(topic) + "\"," + String(qos) + "," + String(retain ? 1 : 0) + "," + String(len);
+        serial->println("AT+QMTPUB=0,0,0,1,\"" + String(topic) + "\",\"" + payload + "\"");
+        // serial->println(cmd);
+        // delay(100); // Chờ module sẵn sàng nhận payload
+        // serial->println(payload);
+        LogReconize("MQTT", "Published");
+    }
+
+    // ---------- Loop xử lý message ----------
+    void mqttLoop()
+    {
+        static String buffer = "";
+
+        while (serial->available())
+        {
+            char c = serial->read();
+            buffer += c;
+
+            // chỉ xử lý khi có QMTRECV
+            if (buffer.indexOf("+QMTRECV:") != -1)
+            {
+                // tìm topic
+                int t1 = buffer.indexOf('"');
+                int t2 = buffer.indexOf('"', t1 + 1);
+
+                // tìm payload start
+                int p1 = buffer.indexOf('"', t2 + 1);
+
+                if (t1 < 0 || t2 < 0 || p1 < 0)
+                    continue;
+
+                // 🔥 QUAN TRỌNG: chỉ parse khi đã có dấu }"
+                int jsonEnd = buffer.indexOf("}\"", p1);
+
+                if (jsonEnd == -1)
+                {
+                    // chưa nhận đủ JSON → chờ tiếp
+                    continue;
+                }
+
+                String topic = buffer.substring(t1 + 1, t2);
+                String payload = buffer.substring(p1 + 1, jsonEnd + 1);
+
+                if (callback)
+                {
+                    callback(topic.c_str(), payload.c_str());
+                }
+
+                buffer = ""; // reset sau khi xử lý
+            }
+        }
+    }
+};
