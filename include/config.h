@@ -18,7 +18,7 @@
 
 // Cấu hình thiết bị
 #define DEVICE_NAME "TraficControll"
-#define SERIAL_NUMBER "smrt123461"
+#define SERIAL_NUMBER "smrt123460"
 
 /* ========= RELAY ========= */
 #define RELAY1 25

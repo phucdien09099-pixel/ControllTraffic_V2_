@@ -22,12 +22,12 @@ public: // note add mode
         // if (stt == 1)
         if (t < green)
         {
-            LogReconize("Traffic", "Green");
+            // LogReconize("Traffic", "Green");
             return true;
         }
         else
         {
-            LogReconize("Traffic", "Red");
+            // LogReconize("Traffic", "Red");
             return false;
         }
     }
